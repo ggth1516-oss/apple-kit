@@ -103,11 +103,42 @@ public actor StageDockSocketServer {
     public let socketPath: String
     public let maxMessageSize: Int
 
-    private let handler: @Sendable (IPCRequest) async -> IPCResponse
+    private let contextualHandler: @Sendable (UUID, IPCRequest) async -> IPCResponse
+    private let onClientDisconnected: (@Sendable (Set<String>) async -> Void)?
     private let listenerState = ListenerState()
     private var acceptTask: Task<Void, Never>?
     private var clientTasks: [UUID: Task<Void, Never>] = [:]
+    private var clientConnections: [UUID: ClientConnection] = [:]
+    private var moduleToClient: [String: UUID] = [:]
+    private var clientToModules: [UUID: Set<String>] = [:]
     public private(set) var isRunning = false
+
+    private final class ClientConnection: @unchecked Sendable {
+        let fd: Int32
+        private let writeLock = NSLock()
+        private var isClosed = false
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+
+        func writeLine(_ data: Data) throws {
+            try writeLock.withLock {
+                guard !isClosed else {
+                    throw StageDockIPCError.connectionClosed
+                }
+                try writeAll(fd: fd, data: data)
+            }
+        }
+
+        func close() {
+            writeLock.withLock {
+                guard !isClosed else { return }
+                isClosed = true
+                Darwin.close(fd)
+            }
+        }
+    }
 
     private final class ListenerState: @unchecked Sendable {
         let wakeReadFD: Int32
@@ -173,7 +204,22 @@ public actor StageDockSocketServer {
     ) throws {
         self.socketPath = try validateSocketPath(socketPath)
         self.maxMessageSize = maxMessageSize
-        self.handler = handler
+        self.contextualHandler = { _, request in
+            await handler(request)
+        }
+        self.onClientDisconnected = nil
+    }
+
+    public init(
+        socketPath: String = StageDockSocketServer.defaultSocketPath(),
+        maxMessageSize: Int = 1 << 20,
+        onClientDisconnected: (@Sendable (Set<String>) async -> Void)? = nil,
+        contextualHandler: @escaping @Sendable (UUID, IPCRequest) async -> IPCResponse
+    ) throws {
+        self.socketPath = try validateSocketPath(socketPath)
+        self.maxMessageSize = maxMessageSize
+        self.onClientDisconnected = onClientDisconnected
+        self.contextualHandler = contextualHandler
     }
 
     public func start() throws {
@@ -283,18 +329,55 @@ public actor StageDockSocketServer {
             task.cancel()
         }
         clientTasks.removeAll()
+        for (_, conn) in clientConnections {
+            conn.close()
+        }
+        clientConnections.removeAll()
+        moduleToClient.removeAll()
+        clientToModules.removeAll()
         unlink(socketPath)
+    }
+
+    public func bindModule(_ moduleId: String, toClient clientID: UUID) {
+        guard clientConnections[clientID] != nil else { return }
+        if let oldClient = moduleToClient[moduleId], oldClient != clientID {
+            clientToModules[oldClient]?.remove(moduleId)
+        }
+        moduleToClient[moduleId] = clientID
+        clientToModules[clientID, default: []].insert(moduleId)
+    }
+
+    @discardableResult
+    public func sendNotification(_ notification: IPCNotification, toModule moduleId: String) -> Bool {
+        guard let clientID = moduleToClient[moduleId],
+              let conn = clientConnections[clientID]
+        else {
+            return false
+        }
+        let encoder = JSONEncoder()
+        guard var payload = try? encoder.encode(notification) else {
+            return false
+        }
+        payload.append(0x0A)
+        do {
+            try conn.writeLine(payload)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func spawnClientHandler(fd: Int32) {
         let clientID = UUID()
         let maxBytes = maxMessageSize
-        let requestHandler = handler
+        let requestHandler = contextualHandler
+        let connection = ClientConnection(fd: fd)
+        clientConnections[clientID] = connection
 
         let task = Task.detached { [weak self] in
             let weakServer = self
             defer {
-                Darwin.close(fd)
+                connection.close()
                 Task { await weakServer?.removeClient(id: clientID) }
             }
 
@@ -310,10 +393,10 @@ public actor StageDockSocketServer {
                     if line.isEmpty { continue }
 
                     let request = try decoder.decode(IPCRequest.self, from: line)
-                    let response = await requestHandler(request)
+                    let response = await requestHandler(clientID, request)
                     var encoded = try encoder.encode(response)
                     encoded.append(0x0A)
-                    try writeAll(fd: fd, data: encoded)
+                    try connection.writeLine(encoded)
                 } catch {
                     break
                 }
@@ -322,8 +405,20 @@ public actor StageDockSocketServer {
         clientTasks[clientID] = task
     }
 
-    private func removeClient(id: UUID) {
+    private func removeClient(id: UUID) async {
         clientTasks.removeValue(forKey: id)
+        clientConnections.removeValue(forKey: id)?.close()
+        let boundModules = clientToModules.removeValue(forKey: id) ?? []
+        var orphanedModules: Set<String> = []
+        for moduleId in boundModules {
+            if moduleToClient[moduleId] == id {
+                moduleToClient.removeValue(forKey: moduleId)
+                orphanedModules.insert(moduleId)
+            }
+        }
+        if !orphanedModules.isEmpty, let onClientDisconnected {
+            await onClientDisconnected(orphanedModules)
+        }
     }
 }
 
@@ -335,6 +430,7 @@ public actor StageDockSocketClient {
 
     private var fd: Int32 = -1
     private var readBuffer = Data()
+    private var pendingNotifications: [IPCNotification] = []
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -382,10 +478,40 @@ public actor StageDockSocketClient {
         payload.append(0x0A)
         try writeAll(fd: fd, data: payload)
 
-        guard let line = try readLine(fd: fd, buffer: &readBuffer, maxBytes: maxMessageSize) else {
-            throw StageDockIPCError.connectionClosed
+        while true {
+            guard let line = try readLine(fd: fd, buffer: &readBuffer, maxBytes: maxMessageSize) else {
+                throw StageDockIPCError.connectionClosed
+            }
+            if line.isEmpty { continue }
+            if let response = try? decoder.decode(IPCResponse.self, from: line) {
+                return response
+            }
+            if let notification = try? decoder.decode(IPCNotification.self, from: line) {
+                pendingNotifications.append(notification)
+                continue
+            }
+            return try decoder.decode(IPCResponse.self, from: line)
         }
-        return try decoder.decode(IPCResponse.self, from: line)
+    }
+
+    public func readNotification() throws -> IPCNotification? {
+        if !pendingNotifications.isEmpty {
+            return pendingNotifications.removeFirst()
+        }
+        guard fd >= 0 else {
+            throw StageDockIPCError.invalidState("Client is not connected")
+        }
+        guard let line = try readLine(fd: fd, buffer: &readBuffer, maxBytes: maxMessageSize) else {
+            return nil
+        }
+        if line.isEmpty { return nil }
+        return try decoder.decode(IPCNotification.self, from: line)
+    }
+
+    public func drainBufferedNotifications() -> [IPCNotification] {
+        let items = pendingNotifications
+        pendingNotifications.removeAll()
+        return items
     }
 
     public func disconnect() {
@@ -393,5 +519,6 @@ public actor StageDockSocketClient {
         Darwin.close(fd)
         fd = -1
         readBuffer.removeAll()
+        pendingNotifications.removeAll()
     }
 }

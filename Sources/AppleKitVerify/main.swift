@@ -124,14 +124,34 @@ struct AppleKitVerify {
         let decodedPopover = try decoder.decode(DeclarativePopoverModel.self, from: encoder.encode(popover))
         precondition(decodedPopover == popover, "DeclarativePopoverModel round-trip failed")
 
-        // 7. UnixDomainSocketIPC: Live ping round-trip + 0600 socket permissions
+        // 7. UnixDomainSocketIPC: Live ping + bidirectional actionInvoked + disconnect cleanup
         let shortUUID = String(UUID().uuidString.prefix(8))
         let socketPath = "/tmp/stagedock-ipc-\(shortUUID).sock"
         defer { try? FileManager.default.removeItem(atPath: socketPath) }
 
-        let server = try StageDockSocketServer(socketPath: socketPath) { request in
-            IPCResponse(id: request.id, result: .object(["pong": .bool(true), "method": .string(request.method.rawValue)]))
+        actor DisconnectTracker {
+            var disconnected: Set<String> = []
+            func record(_ ids: Set<String>) { disconnected.formUnion(ids) }
+            func snapshot() -> Set<String> { disconnected }
         }
+        let tracker = DisconnectTracker()
+        let serverBox = ManagedServerBox()
+        let server = try StageDockSocketServer(
+            socketPath: socketPath,
+            onClientDisconnected: { moduleIDs in
+                await tracker.record(moduleIDs)
+            },
+            contextualHandler: { clientID, request in
+                if request.method == .registerModule,
+                   case let .object(obj) = request.params,
+                   case let .string(modID) = obj["moduleId"]
+                {
+                    await serverBox.server?.bindModule(modID, toClient: clientID)
+                }
+                return IPCResponse(id: request.id, result: .object(["pong": .bool(true), "method": .string(request.method.rawValue)]))
+            }
+        )
+        await serverBox.set(server)
         try await server.start()
 
         let sockAttrs = try FileManager.default.attributesOfItem(atPath: socketPath)
@@ -147,9 +167,37 @@ struct AppleKitVerify {
             pingResponse.result == .object(["pong": .bool(true), "method": .string("ping")]),
             "UnixDomainSocketIPC ping response mismatch"
         )
+
+        let regResponse = try await client.send(IPCRequest(
+            id: "reg-1",
+            method: .registerModule,
+            params: .object(["moduleId": .string("test-mod")])
+        ))
+        precondition(regResponse.error == nil, "registerModule failed")
+
+        let pushed = await server.sendNotification(
+            IPCNotification(method: .actionInvoked, params: .object(["moduleId": .string("test-mod"), "actionId": .string("refresh")])),
+            toModule: "test-mod"
+        )
+        precondition(pushed, "Expected server.sendNotification to succeed")
+        let receivedNote = try await client.readNotification()
+        precondition(
+            receivedNote?.method == .actionInvoked &&
+            receivedNote?.params == .object(["moduleId": .string("test-mod"), "actionId": .string("refresh")]),
+            "Expected actionInvoked notification on client"
+        )
+
         await client.disconnect()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let disconnectedModules = await tracker.snapshot()
+        precondition(disconnectedModules.contains("test-mod"), "Expected test-mod disconnect callback")
         await server.stop()
 
-        print("AppleKitVerify: ALL CHECKS PASSED (apps discovered: \(apps.count), socketPerms: 0600)")
+        print("AppleKitVerify: ALL CHECKS PASSED (apps discovered: \(apps.count), socketPerms: 0600, bidirectionalIPC: ok)")
     }
+}
+
+private actor ManagedServerBox {
+    var server: StageDockSocketServer?
+    func set(_ server: StageDockSocketServer) { self.server = server }
 }

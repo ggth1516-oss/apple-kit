@@ -94,6 +94,22 @@ public enum StageDockIPCMethod: String, Codable, Sendable {
     case openCompanion
     case ephemeralTile
     case registerSpotlightItems
+    case actionInvoked
+}
+
+public struct IPCNotification: Codable, Sendable, Equatable {
+    public let jsonrpc: String
+    public let method: StageDockIPCMethod
+    public let params: JSONValue?
+
+    public init(
+        method: StageDockIPCMethod,
+        params: JSONValue? = nil
+    ) {
+        self.jsonrpc = "2.0"
+        self.method = method
+        self.params = params
+    }
 }
 
 public struct IPCRequest: Codable, Sendable, Equatable {
