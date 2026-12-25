@@ -41,4 +41,20 @@ public enum PermissionChecker: Sendable {
         guard let url = URL(string: pane.rawValue) else { return false }
         return NSWorkspace.shared.open(url)
     }
+
+    /// Returns `true` if Screen Recording permission is currently granted.
+    public static func isScreenRecordingGranted() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    /// Requests Screen Recording permission from the system if not yet granted.
+    @discardableResult
+    public static func requestScreenRecording() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    /// Clear System Settings label for Accessibility on macOS 27+.
+    public static var accessibilitySettingsLabel: String {
+        "Accessibility (Device Control and Data Access)"
+    }
 }
