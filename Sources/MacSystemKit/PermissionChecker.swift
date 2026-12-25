@@ -1,0 +1,44 @@
+@preconcurrency import ApplicationServices
+import AppKit
+import Foundation
+
+/// Checks macOS privacy permissions (Accessibility & Automation) and opens exact System Settings panes.
+public enum PermissionChecker: Sendable {
+    public enum PrivacyPane: String, Sendable {
+        case accessibility = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case automation = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+        case screenRecording = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    }
+
+    /// Returns `true` if Accessibility permission is granted. Optionally prompts the system dialog.
+    public static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
+        if prompt {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+        return AXIsProcessTrusted()
+    }
+
+    /// Checks Automation permission for targeting a specific application bundle identifier via AppleEvents.
+    /// Note: Pass `askUserIfNeeded: true` only when triggered by an explicit user action.
+    public static func automationStatus(
+        forBundleIdentifier bundleID: String,
+        askUserIfNeeded: Bool = false
+    ) -> OSStatus {
+        let targetDesc = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        return AEDeterminePermissionToAutomateTarget(
+            targetDesc.aeDesc,
+            typeWildCard,
+            typeWildCard,
+            askUserIfNeeded
+        )
+    }
+
+    /// Opens the requested macOS System Settings privacy pane.
+    @MainActor
+    @discardableResult
+    public static func openPrivacySettings(_ pane: PrivacyPane) -> Bool {
+        guard let url = URL(string: pane.rawValue) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+}
